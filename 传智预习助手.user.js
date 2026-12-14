@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         传智预习助手
 // @namespace    local.ityxb.helper
-// @version      0.1.3
+// @version      0.1.4
 // @description  传智高校学习平台预习页：视频加速/静音/自动播放、自动切换下一节、习题自动作答
 // @match        https://stu.ityxb.com/*
 // @match        https://*.ityxb.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 传智预习助手 v0.1.3
+ * 传智预习助手 v0.1.4
  * 单文件、无外部依赖。只做三件事：
  *   1. 视频：静音、倍速、自动播放、切后台续播
  *   2. 目录：看完自动点下一个未完成的小节 / 习题
@@ -71,6 +71,7 @@
     nextClickCount: 0,
     quizSig: '',
     quizStuckAt: 0,
+    endedAt: 0,
     quizTries: 0,
     answering: false,
     lastAnswerAt: 0,
@@ -370,6 +371,7 @@
     v.__cxbHooked = true;
     v.addEventListener('pause', function () {
       if (!state.running || !state.cfg.autoPlay) return;
+      if (v.ended) return; // 播完不是“被暂停”，交给 next 逻辑
       if (v.__cxbManual) return; // 用户手动点暂停不抢
       var away = true;
       try {
@@ -457,9 +459,12 @@
 
   // ---------------- 目录 ----------------
 
-  // 只取“知识点/习题”这类叶子项：必须带进度百分比，且不包含其它 chapter-item-box
-  // 章标题（第2章 Java编程基础）没有百分比，点它只会折叠目录，会导致视频反复重播
+  // 真实结构：.chapter-item-box（章节，含 .chapter-text）> .points-box > .point-item-box（知识点/习题）
+  // 只取 .point-item-box 这一层，否则会把整章的文字当成一项
   function dirItems() {
+    var leaves = $$('.point-item-box');
+    if (leaves.length) return leaves;
+    // 兜底：老结构
     return $$('.chapter-item-box').filter(function (el) {
       if (!/\d{1,3}\s*%/.test(text(el))) return false;
       return $$('.chapter-item-box', el).length === 0;
@@ -475,16 +480,21 @@
       .trim();
   }
 
-  // 每项的文字与进度：形如 “什么是Java （05:22） 100%” / “习题 0%”
+  // 每项标题与进度：标题优先取 .point-text 的 title 属性（不带时长）
   function itemInfo(el) {
     var t = text(el);
-    var m = t.match(/(\d{1,3})\s*%/);
+    var nameEl = $('.point-text', el) || $('.chapter-text', el);
+    var raw = '';
+    if (nameEl) raw = nameEl.getAttribute('title') || text(nameEl);
+    if (!raw) raw = t.replace(/\d{1,3}\s*%/g, '').trim();
+    var pEl = $('.point-progress-box', el);
+    var pm = (pEl ? text(pEl) : t).match(/(\d{1,3})\s*%/);
     return {
-      title: t.replace(/\d{1,3}\s*%/, '').trim(),
-      norm: normTitle(t),
-      percent: m ? Number(m[1]) : null,
+      title: raw.trim(),
+      norm: normTitle(raw),
+      percent: pm ? Number(pm[1]) : null,
       text: t,
-      isQuiz: /习题/.test(t)
+      isQuiz: !!$('.point-topic-box', el) || /习题/.test(raw)
     };
   }
 
@@ -497,19 +507,30 @@
   function findNextItem() {
     var items = dirItems();
     if (!items.length) return null;
-    var cur = normTitle(currentTitle());
     var curIdx = -1;
-    for (var i = 0; i < items.length; i++) {
-      var info = itemInfo(items[i]);
-      if (cur && info.norm && cur.indexOf(info.norm) >= 0) {
+    var cur = normTitle(currentTitle());
+    var i;
+    // 正在播放的项有 playing-status 标记，优先用它
+    for (i = 0; i < items.length; i++) {
+      if ($('.playing-status', items[i])) {
         curIdx = i;
         break;
+      }
+    }
+    if (curIdx < 0) {
+      for (i = 0; i < items.length; i++) {
+        var info0 = itemInfo(items[i]);
+        if (cur && info0.norm && cur.indexOf(info0.norm) >= 0) {
+          curIdx = i;
+          break;
+        }
       }
     }
     var pick = function (el) {
       var it = itemInfo(el);
       // 选中的就是当前正打开的那一项，点了也没用
       if (cur && it.norm && cur.indexOf(it.norm) >= 0) return false;
+      if ($('.playing-status', el)) return false;
       return it.percent === null || it.percent < 100;
     };
     for (var j = curIdx + 1; j < items.length; j++) {
@@ -538,7 +559,9 @@
     state.lastItemTitle = info.title;
     state.lastItemNorm = info.norm;
     state.lastItemAt = Date.now();
-    clickEl(el);
+    // 点击目标优先 .point-info-box（Vue 的点击事件挂在这一层），只点一次
+    var target = $('.point-info-box', el) || el;
+    clickEl(target);
     log('切换到下一项：' + info.title + (reason ? '（' + reason + '）' : ''), true);
     return true;
   }
@@ -950,12 +973,25 @@
         state.video = null;
         state.quizSig = '';
         state.quizTries = 0;
+        state.endedAt = 0;
       }
       state.kind = detectKind();
       renderStatus();
       if (state.kind === 'video') {
         var v = pickVideo();
         if (v) {
+          // 已播完的视频不要再 play，否则会无限重播同一个视频
+          if (v.ended) {
+            if (state.cfg.autoNext) {
+              if (!state.endedAt) state.endedAt = Date.now();
+              if (Date.now() - state.endedAt > 2500) {
+                state.endedAt = 0;
+                clickDoneButton();
+                gotoNextItem('视频已结束');
+              }
+            }
+            return;
+          }
           if (state.video !== v) setupVideo(v);
           else if (state.cfg.autoPlay && v.paused) tryPlay(v);
         }
@@ -1065,9 +1101,9 @@
     var root = document.createElement('div');
     root.id = 'cxb-root';
     root.innerHTML = [
-      '<div id="cxb-ball" title="传智预习助手 v0.1.3">传智</div>',
+      '<div id="cxb-ball" title="传智预习助手 v0.1.4">传智</div>',
       '<div id="cxb-panel">',
-      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.3</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
+      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.4</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
       '  <div class="cxb-body">',
       '    <div class="cxb-status" id="cxb-status">当前页面：未知 / 未运行</div>',
       '    <div class="cxb-row"><label>自动播放视频</label><input type="checkbox" id="cxb-autoPlay"></div>',
@@ -1343,7 +1379,7 @@
     buildUI();
     applyUIPos();
     setOpen(state.ui.open);
-    log('脚本已加载，v0.1.3，点击「开始」运行', true);
+    log('脚本已加载，v0.1.4，点击「开始」运行', true);
   }
 
   if (document.readyState === 'loading') {
