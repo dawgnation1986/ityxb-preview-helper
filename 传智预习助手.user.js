@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         传智预习助手
 // @namespace    local.ityxb.helper
-// @version      0.1.7
+// @version      0.1.8
 // @description  传智高校学习平台预习页：视频加速/静音/自动播放、自动切换下一节、习题自动作答
 // @match        https://stu.ityxb.com/*
 // @match        https://*.ityxb.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 传智预习助手 v0.1.7
+ * 传智预习助手 v0.1.8
  * 单文件、无外部依赖。只做三件事：
  *   1. 视频：静音、倍速、自动播放、切后台续播
  *   2. 目录：看完自动点下一个未完成的小节 / 习题
@@ -971,6 +971,11 @@
     var now = Date.now();
     if (now - state.endedAt < 8000) return;
     state.endedAt = now;
+    // 视频已经被换走 / 页面已经进到习题：不补进度也不跳项，交给答题逻辑
+    if (!v || !document.body.contains(v) || detectKind() === 'quiz') {
+      log('视频页已经切走，不再补进度', true);
+      return;
+    }
     var p = currentItemPercent();
     if (p !== null && p < 100) {
       if (state.fillCount < 3) {
@@ -998,32 +1003,65 @@
       gotoNextItem(reason);
       return;
     }
-    advanceAfterDone(reason);
+    advanceAfterDone(reason, true);
   }
 
   // 点「完成」→ 跟着平台进度走：进度还在涨就继续等，涨到 100% 才切下一项
-  async function advanceAfterDone(reason) {
+  // fromVideo=true 时更保守：平台自己翻页（播完直接进习题最常见）就不再点，留给答题逻辑
+  async function advanceAfterDone(reason, fromVideo) {
     var start = Date.now();
+    var startTitle = normTitle(currentTitle());
+    var startHref = location.href;
     var lastP = -1;
+    var nullCount = 0;
     var sameCount = 0;
     var doneClicks = 0;
     var resumed = false;
     while (state.running && Date.now() - start < 90000) {
+      var elapsed = Date.now() - start;
       if (doneClicks < 2) {
         clickDoneButton();
         doneClicks += 1;
       }
+      if (fromVideo) {
+        // 平台已经自己切到别的项 / 已经渲染出习题：绝不能再去点下一项，否则习题会被跳过
+        var nowTitle = normTitle(currentTitle());
+        if (location.href !== startHref || (startTitle && nowTitle && nowTitle !== startTitle)) {
+          log('页面已经自己切到「' + (nowTitle || '下一项') + '」，不再重复点击', true);
+          return;
+        }
+        if (detectKind() === 'quiz') {
+          log('已经进入习题页，留给答题逻辑，不跳项', true);
+          return;
+        }
+        // 播完先留 5 秒，避免平台还没来得及切页（播完直接进习题）就被点走
+        if (elapsed < 5000) {
+          await sleep(1000);
+          continue;
+        }
+      }
       var p = currentItemPercent();
-      if (p === null || p >= 100) {
+      if (p !== null && p >= 100) {
         gotoNextItem(reason);
         return;
       }
-      if (p === lastP) sameCount += 1;
+      if (p === null) {
+        if (!fromVideo) {
+          gotoNextItem(reason);
+          return;
+        }
+        // 视频流读不到进度：再等 10 秒，仍读不到才走，避免刚播完就切页
+        nullCount += 1;
+        if (nullCount >= 5) {
+          gotoNextItem(reason);
+          return;
+        }
+      } else if (p === lastP) sameCount += 1;
       else {
         sameCount = 0;
         lastP = p;
       }
-      if (sameCount >= 5) {
+      if (p !== null && sameCount >= 5) {
         // 进度卡住：视频还有剩余就继续播，别急着跳
         var v = state.video;
         if (!resumed && v && isFinite(v.duration) && v.currentTime < v.duration - 1) {
@@ -1196,6 +1234,8 @@
         return;
       }
       if (state.kind === 'quiz') {
+        // 习题页不需要补进度，顺手解除 1 倍速锁定
+        if (state.fillRate > 0) clearFill();
         if (!state.cfg.autoQuiz) {
           log('当前是习题，但“自动答题”已关闭');
           return;
@@ -1302,9 +1342,9 @@
     var root = document.createElement('div');
     root.id = 'cxb-root';
     root.innerHTML = [
-      '<div id="cxb-ball" title="传智预习助手 v0.1.7">传智</div>',
+      '<div id="cxb-ball" title="传智预习助手 v0.1.8">传智</div>',
       '<div id="cxb-panel">',
-      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.7</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
+      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.8</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
       '  <div class="cxb-body">',
       '    <div class="cxb-status" id="cxb-status">当前页面：未知 / 未运行</div>',
       '    <div class="cxb-row"><label>自动播放视频</label><input type="checkbox" id="cxb-autoPlay"></div>',
@@ -1582,7 +1622,7 @@
     buildUI();
     applyUIPos();
     setOpen(state.ui.open);
-    log('脚本已加载，v0.1.7，点击「开始」运行', true);
+    log('脚本已加载，v0.1.8，点击「开始」运行', true);
   }
 
   if (document.readyState === 'loading') {
