@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         传智预习助手
 // @namespace    local.ityxb.helper
-// @version      0.1.1
+// @version      0.1.2
 // @description  传智高校学习平台预习页：视频加速/静音/自动播放、自动切换下一节、习题自动作答
 // @match        https://stu.ityxb.com/*
 // @match        https://*.ityxb.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 传智预习助手 v0.1.1
+ * 传智预习助手 v0.1.2
  * 单文件、无外部依赖。只做三件事：
  *   1. 视频：静音、倍速、自动播放、切后台续播
  *   2. 目录：看完自动点下一个未完成的小节 / 习题
@@ -69,6 +69,7 @@
     lastItemAt: 0,
     nextClickCount: 0,
     quizSig: '',
+    quizStuckAt: 0,
     quizTries: 0,
     answering: false,
     lastAnswerAt: 0,
@@ -618,9 +619,20 @@
     var els = optionEls();
     if (!els[idx]) return false;
     var el = els[idx];
+    // 先点原生 input，避免多选时点两次把勾选又取消掉
+    var inp = el.querySelector('input[type="radio"],input[type="checkbox"]');
+    if (inp) {
+      try {
+        if (!inp.checked) inp.click();
+      } catch (e) {
+        // 忽略
+      }
+      if (inp.checked) return true;
+    }
     var target = $('.el-radio', el) || $('.el-checkbox', el) || $('label', el) || el;
     clickEl(target);
-    if (!isChecked(el)) clickEl(el);
+    if (isChecked(el)) return true;
+    if (target !== el) clickEl(el);
     return true;
   }
 
@@ -768,12 +780,31 @@
     var btns = $$('button,.el-button', root || document);
     for (var i = 0; i < btns.length; i++) {
       var t = text(btns[i]);
-      if (/提交|确认|确定|下一题/.test(t) && !/取消/.test(t)) {
+      if (/提交|确认|确定|下一题|下一道/.test(t) && !/取消/.test(t)) {
         clickEl(btns[i]);
         return t;
       }
     }
     return '';
+  }
+
+  // 有些题点选项即判（页面直接弹“恭喜你答对了”），没有提交按钮，这时找“下一题”
+  function clickNextQuestion() {
+    var btns = $$('button,.el-button,a,span');
+    for (var i = 0; i < btns.length; i++) {
+      var t = text(btns[i]);
+      if (t && t.length <= 8 && /^(下一题|下一道|继续下一题)$/.test(t) && isVisible(btns[i])) {
+        clickEl(btns[i]);
+        return t;
+      }
+    }
+    return '';
+  }
+
+  // 页面上是否已经出现判题反馈
+  function hasQuizFeedback() {
+    var t = text(quizRoot() || document.body);
+    return /答对了|回答正确|回答错误|答错了|恭喜你/.test(t);
   }
 
   // 答一道题：读题 → 缓存/请求 → 落答案 → 提交
@@ -818,7 +849,11 @@
           if (state.cfg.autoNext) setTimeout(gotoNextItem, 2000);
         }
       } else {
-        log('没找到提交按钮', true);
+        // 没有提交按钮：这类题点选项即判（页面直接弹“恭喜你答对了”）
+        if (hasQuizFeedback()) log('点选即判，页面已给出判题结果');
+        var nb = clickNextQuestion();
+        if (nb) log('已点击：' + nb, true);
+        else log('这题点选即判，没有提交/下一题按钮，等页面自己切题', true);
       }
     } catch (e) {
       log('答题失败：' + errMsg(e), true);
@@ -867,8 +902,26 @@
         return;
       }
       if (state.kind === 'quiz') {
-        if (state.cfg.autoQuiz) await answerOne();
-        else log('当前是习题，但“自动答题”已关闭');
+        if (!state.cfg.autoQuiz) {
+          log('当前是习题，但“自动答题”已关闭');
+          return;
+        }
+        var q = readQuestion();
+        // 同一道题停太久：多半是点选即判、页面没有“下一题”，判本节答完继续往下走
+        if (q && q.sig === state.quizSig && !state.answering) {
+          if (!state.quizStuckAt) state.quizStuckAt = Date.now();
+          if (Date.now() - state.quizStuckAt > 6000) {
+            state.quizStuckAt = 0;
+            state.quizSig = '';
+            if (state.cfg.autoNext) {
+              log('本节题目已答完，进入下一项', true);
+              gotoNextItem('习题已完成');
+            }
+          }
+          return;
+        }
+        state.quizStuckAt = 0;
+        await answerOne();
         return;
       }
       // 视频和习题都没有：可能是目录页 / 加载中，超过一段时间就往下推
@@ -952,9 +1005,9 @@
     var root = document.createElement('div');
     root.id = 'cxb-root';
     root.innerHTML = [
-      '<div id="cxb-ball" title="传智预习助手 v0.1.1">传智</div>',
+      '<div id="cxb-ball" title="传智预习助手 v0.1.2">传智</div>',
       '<div id="cxb-panel">',
-      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.1</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
+      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.2</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
       '  <div class="cxb-body">',
       '    <div class="cxb-status" id="cxb-status">当前页面：未知 / 未运行</div>',
       '    <div class="cxb-row"><label>自动播放视频</label><input type="checkbox" id="cxb-autoPlay"></div>',
@@ -1185,7 +1238,7 @@
     buildUI();
     applyUIPos();
     setOpen(state.ui.open);
-    log('脚本已加载，v0.1.1，点击「开始」运行', true);
+    log('脚本已加载，v0.1.2，点击「开始」运行', true);
   }
 
   if (document.readyState === 'loading') {
