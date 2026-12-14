@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         传智预习助手
 // @namespace    local.ityxb.helper
-// @version      0.1.4
+// @version      0.1.5
 // @description  传智高校学习平台预习页：视频加速/静音/自动播放、自动切换下一节、习题自动作答
 // @match        https://stu.ityxb.com/*
 // @match        https://*.ityxb.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 传智预习助手 v0.1.4
+ * 传智预习助手 v0.1.5
  * 单文件、无外部依赖。只做三件事：
  *   1. 视频：静音、倍速、自动播放、切后台续播
  *   2. 目录：看完自动点下一个未完成的小节 / 习题
@@ -366,6 +366,18 @@
   }
 
   // 视频被平台暂停时自动续播（切后台/失焦时最常发生）
+  // 视频是否真的播到结尾：duration 未知或 currentTime 差得多，都不能算“看完”
+  function videoReallyEnded(v) {
+    try {
+      var d = Number(v.duration);
+      var t = Number(v.currentTime);
+      if (!isFinite(d) || d <= 0) return false;
+      return t >= d - 2.5;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function hookResume(v) {
     if (!v || v.__cxbHooked) return;
     v.__cxbHooked = true;
@@ -401,12 +413,14 @@
       }
     });
     v.addEventListener('ended', function () {
+      if (!videoReallyEnded(v)) {
+        log('视频提前触发了结束（进度未到末尾），先不切换', true);
+        return;
+      }
       log('视频播放结束', true);
       if (!state.running || !state.cfg.autoNext) return;
       setTimeout(function () {
-        // 先点掉页面上的「完成」，再进下一个视频
-        clickDoneButton();
-        setTimeout(gotoNextItem, 1200);
+        advanceAfterDone('视频已结束');
       }, 800);
     });
   }
@@ -882,6 +896,61 @@
     return /答对了|回答正确|回答错误|答错了|恭喜你/.test(t);
   }
 
+  // 页面刷新后第一题可能还在渲染：等题干与选项稳定约 1 秒再动手，避免点太快
+  async function waitQuizReady(sig) {
+    var start = Date.now();
+    var stable = 0;
+    while (state.running && Date.now() - start < 6000) {
+      await sleep(250);
+      var q = readQuestion();
+      if (q && q.sig === sig) stable += 1;
+      else stable = 0;
+      if (stable >= 3 && Date.now() - start >= 900) return true;
+    }
+    return false;
+  }
+
+  // 等提交/完成按钮出现再点（最长 timeoutMs）；若已出现判题反馈则提前返回
+  async function clickSubmitWhenReady(timeoutMs) {
+    var start = Date.now();
+    while (state.running && Date.now() - start < timeoutMs) {
+      var btn = submitQuiz();
+      if (btn) return btn;
+      if (hasQuizFeedback() && Date.now() - start > 2500) return '';
+      await sleep(400);
+    }
+    return '';
+  }
+
+  // 当前项的进度百分比（正在播放/打开的那一项）
+  function currentItemPercent() {
+    var items = dirItems();
+    for (var i = 0; i < items.length; i++) {
+      if ($('.playing-status', items[i])) {
+        var info = itemInfo(items[i]);
+        return info.percent;
+      }
+    }
+    return null;
+  }
+
+  // 点「完成」→ 确认进度到 100% 再切下一项，避免平台没记进度就跳走
+  async function advanceAfterDone(reason) {
+    for (var k = 0; k < 3; k++) {
+      clickDoneButton();
+      await sleep(2500);
+      if (!state.running) return;
+      var p = currentItemPercent();
+      if (p === null || p >= 100) {
+        gotoNextItem(reason);
+        return;
+      }
+      log('本节进度还是 ' + p + '%，再等一会儿', true);
+    }
+    log('进度一直没到 100%，仍然进入下一项', true);
+    gotoNextItem(reason);
+  }
+
   // 答一道题：读题 → 缓存/请求 → 落答案 → 提交
   async function answerOne() {
     if (state.answering) return;
@@ -892,6 +961,8 @@
     state.quizSig = q.sig;
     try {
       log('发现题目（' + (q.typeText || q.type) + '）：' + q.stem.slice(0, 30));
+      var ready = await waitQuizReady(q.sig);
+      if (!ready) log('题目渲染有点慢，仍然尝试作答', true);
       var ans = state.bank[q.sig];
       if (!ans) {
         ans = await askAI(q);
@@ -901,13 +972,15 @@
       } else {
         log('命中题库：' + ans);
       }
-      await sleep(Math.round(state.cfg.quizDelay * 1000));
+      // 首题留着一点渲染时间，至少 0.8 秒再点选项
+      await sleep(Math.max(800, Math.round(state.cfg.quizDelay * 1000)));
       if (!state.running) return;
       var applied = applyAnswer(q, ans);
       log(applied ? '已填入答案：' + ans : '没能填入答案：' + ans, true);
       if (!applied) return;
-      await sleep(Math.round(state.cfg.quizDelay * 1000));
-      var btn = submitQuiz();
+      // 选完再等一会儿，让 Vue 把选中状态提交上去
+      await sleep(Math.max(700, Math.round(state.cfg.quizDelay * 1000)));
+      var btn = await clickSubmitWhenReady(8000);
       if (btn) {
         log('已点击：' + btn, true);
         state.quizTries = 0;
@@ -916,7 +989,7 @@
         if (/完成/.test(btn)) {
           if (state.cfg.autoNext) {
             log('本节已完成，进入下一项', true);
-            gotoNextItem('本节已完成');
+            await advanceAfterDone('本节已完成');
           }
           return;
         }
@@ -932,11 +1005,16 @@
           if (state.cfg.autoNext) setTimeout(gotoNextItem, 2000);
         }
       } else {
-        // 没有提交按钮：这类题点选项即判（页面直接弹“恭喜你答对了”）
-        if (hasQuizFeedback()) log('点选即判，页面已给出判题结果');
-        var nb = clickNextQuestion();
-        if (nb) log('已点击：' + nb, true);
-        else log('这题点选即判，没有提交/下一题按钮，等页面自己切题', true);
+        // 没有提交按钮：可能还没渲染完，也可能这类题点选即判
+        if (hasQuizFeedback()) {
+          log('点选即判，页面已给出判题结果');
+          var nb = clickNextQuestion();
+          if (nb) log('已点击：' + nb, true);
+          else log('这题点选即判，等页面自己切题', true);
+        } else {
+          log('没找到提交/完成按钮，再等一轮（不急着切走）', true);
+          state.quizSig = '';
+        }
       }
     } catch (e) {
       log('答题失败：' + errMsg(e), true);
@@ -982,12 +1060,11 @@
         if (v) {
           // 已播完的视频不要再 play，否则会无限重播同一个视频
           if (v.ended) {
-            if (state.cfg.autoNext) {
+            if (state.cfg.autoNext && videoReallyEnded(v)) {
               if (!state.endedAt) state.endedAt = Date.now();
               if (Date.now() - state.endedAt > 2500) {
                 state.endedAt = 0;
-                clickDoneButton();
-                gotoNextItem('视频已结束');
+                advanceAfterDone('视频已结束');
               }
             }
             return;
@@ -1006,7 +1083,8 @@
         // 同一道题停太久：多半是点选即判、页面没有“下一题”，判本节答完继续往下走
         if (q && q.sig === state.quizSig && !state.answering) {
           if (!state.quizStuckAt) state.quizStuckAt = Date.now();
-          if (Date.now() - state.quizStuckAt > 6000) {
+          // 只有已经作答且页面给了判题结果，才认为这题不需要提交按钮
+          if (Date.now() - state.quizStuckAt > 12000 && hasQuizFeedback()) {
             state.quizStuckAt = 0;
             state.quizSig = '';
             if (state.cfg.autoNext) {
@@ -1101,9 +1179,9 @@
     var root = document.createElement('div');
     root.id = 'cxb-root';
     root.innerHTML = [
-      '<div id="cxb-ball" title="传智预习助手 v0.1.4">传智</div>',
+      '<div id="cxb-ball" title="传智预习助手 v0.1.5">传智</div>',
       '<div id="cxb-panel">',
-      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.4</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
+      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.5</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
       '  <div class="cxb-body">',
       '    <div class="cxb-status" id="cxb-status">当前页面：未知 / 未运行</div>',
       '    <div class="cxb-row"><label>自动播放视频</label><input type="checkbox" id="cxb-autoPlay"></div>',
@@ -1379,7 +1457,7 @@
     buildUI();
     applyUIPos();
     setOpen(state.ui.open);
-    log('脚本已加载，v0.1.4，点击「开始」运行', true);
+    log('脚本已加载，v0.1.5，点击「开始」运行', true);
   }
 
   if (document.readyState === 'loading') {
