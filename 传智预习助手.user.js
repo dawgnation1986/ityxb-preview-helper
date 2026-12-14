@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         传智预习助手
 // @namespace    local.ityxb.helper
-// @version      0.1.8
+// @version      0.1.9
 // @description  传智高校学习平台预习页：视频加速/静音/自动播放、自动切换下一节、习题自动作答
 // @match        https://stu.ityxb.com/*
 // @match        https://*.ityxb.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 传智预习助手 v0.1.8
+ * 传智预习助手 v0.1.9
  * 单文件、无外部依赖。只做三件事：
  *   1. 视频：静音、倍速、自动播放、切后台续播
  *   2. 目录：看完自动点下一个未完成的小节 / 习题
@@ -274,9 +274,34 @@
     return out;
   }
 
+  // 真的“摆在屏幕上看得见”：切页后旧模块常被隐藏但仍留在 DOM 里
+  function isReallyVisible(el) {
+    if (!el) return false;
+    try {
+      var r = el.getBoundingClientRect();
+      if (!r || r.width < 4 || r.height < 4) return false;
+      var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      if (vh && vw && (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw)) return false;
+      var cs = window.getComputedStyle(el);
+      if (cs) {
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        if (Number(cs.opacity) < 0.05) return false;
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function pickVideo() {
     var list = findVideos();
     if (!list.length) return null;
+    // 优先挑真正显示出来的视频，避免选中切页后残留的隐藏 video
+    var shown = list.filter(function (v) {
+      return isReallyVisible(v);
+    });
+    if (shown.length) list = shown;
     var best = null;
     var bestA = -1;
     list.forEach(function (v) {
@@ -362,6 +387,28 @@
     state.fillCount = 0;
   }
 
+  // 兜底：直接点视频正中间那个大播放按钮（各播放器 class 五花八门，按坐标点最稳）
+  function clickPlayOverlay(v) {
+    if (!v || !isReallyVisible(v)) return false;
+    if (Date.now() - state.lastPlayClick < 2500) return false;
+    try {
+      var r = v.getBoundingClientRect();
+      var el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (!el) return false;
+      var target = el;
+      for (var i = 0; i < 3 && target.parentElement; i++) {
+        if (/play|btn|icon|mask|video/i.test(String(target.className || ''))) break;
+        target = target.parentElement;
+      }
+      state.lastPlayClick = Date.now();
+      clickEl(target);
+      log('点击播放器中央按钮');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function tryPlay(v) {
     if (!v) return false;
     if (state.cfg.mute) {
@@ -387,7 +434,7 @@
       p.then(function () {
         // 播放成功
       }, function () {
-        clickPlayButton();
+        if (!clickPlayButton()) clickPlayOverlay(v);
       });
     }
     return true;
@@ -612,8 +659,14 @@
 
   // ---------------- 习题 ----------------
 
+  // 只认「真正显示出来」的习题容器：切到视频后旧习题 DOM 常被隐藏但仍留在页面里
   function quizRoot() {
-    return $('.answer-questions-box') || $('.questions-lists-box') || $('.question-info-box');
+    var cands = ['.answer-questions-box', '.questions-lists-box', '.question-info-box'];
+    for (var i = 0; i < cands.length; i++) {
+      var el = $(cands[i]);
+      if (el && isReallyVisible(el)) return el;
+    }
+    return null;
   }
 
   function readQuestion() {
@@ -1017,19 +1070,25 @@
     var sameCount = 0;
     var doneClicks = 0;
     var resumed = false;
+    // 答题流：答完后如果页面已经变成视频（平台自己切过去了），就别再点目录了
+    if (!fromVideo && detectKind() === 'video') {
+      log('平台已经切到视频，交给播放逻辑', true);
+      return;
+    }
     while (state.running && Date.now() - start < 90000) {
       var elapsed = Date.now() - start;
       if (doneClicks < 2) {
         clickDoneButton();
         doneClicks += 1;
       }
+      // 平台已经自己切到别的项：绝不能再点目录，否则会把新页面顶掉
+      var nowTitle = normTitle(currentTitle());
+      if (location.href !== startHref || (startTitle && nowTitle && nowTitle !== startTitle)) {
+        log('页面已经自己切到「' + (nowTitle || '下一项') + '」，不再重复点击', true);
+        return;
+      }
       if (fromVideo) {
-        // 平台已经自己切到别的项 / 已经渲染出习题：绝不能再去点下一项，否则习题会被跳过
-        var nowTitle = normTitle(currentTitle());
-        if (location.href !== startHref || (startTitle && nowTitle && nowTitle !== startTitle)) {
-          log('页面已经自己切到「' + (nowTitle || '下一项') + '」，不再重复点击', true);
-          return;
-        }
+        // 已经渲染出习题就交给答题逻辑，别跳过去
         if (detectKind() === 'quiz') {
           log('已经进入习题页，留给答题逻辑，不跳项', true);
           return;
@@ -1062,9 +1121,14 @@
         lastP = p;
       }
       if (p !== null && sameCount >= 5) {
-        // 进度卡住：视频还有剩余就继续播，别急着跳
+        // 进度卡住：只有视频流才需要回头补播，答题流到时间就走
         var v = state.video;
-        if (!resumed && v && isFinite(v.duration) && v.currentTime < v.duration - 1) {
+        if (!fromVideo) {
+          if (elapsed > 12000) {
+            gotoNextItem(reason);
+            return;
+          }
+        } else if (!resumed && v && isFinite(v.duration) && v.currentTime < v.duration - 1) {
           resumed = true;
           startFill(v);
           try {
@@ -1136,7 +1200,14 @@
           }
         } else if (!q2) {
           log('本节习题已答完', true);
-          if (state.cfg.autoNext) setTimeout(gotoNextItem, 2000);
+          // 记下刚做完的项，避免目录进度还没刷新时又把它点回来
+          state.lastItemNorm = normTitle(currentTitle());
+          state.lastItemAt = Date.now();
+          if (state.cfg.autoNext) {
+            setTimeout(function () {
+              advanceAfterDone('习题已完成');
+            }, 1500);
+          }
         }
       } else {
         // 没有提交按钮：可能还没渲染完，也可能这类题点选即判
@@ -1162,7 +1233,7 @@
   function quizVisible() {
     var root = quizRoot();
     if (!root) return false;
-    if (!isVisible(root)) return false;
+    if (!isReallyVisible(root)) return false;
     // 有题干才算真在答题
     return !!text($('.question-title-text', root) || $('.question-title-box', root));
   }
@@ -1221,7 +1292,11 @@
             return;
           }
           if (state.video !== v) setupVideo(v);
-          else if (state.cfg.autoPlay && v.paused) tryPlay(v);
+          else if (state.cfg.autoPlay && v.paused) {
+            tryPlay(v);
+            // play() 可能被播放器吞掉，隔几秒补点一次中央播放按钮
+            if (Date.now() - state.lastPlayClick > 4000) clickPlayOverlay(v);
+          }
           // 平台改倍速 / 上一节补进度没收尾，都在这里纠正回来
           if (Math.abs((v.playbackRate || 1) - wantRate()) > 0.01) {
             try {
@@ -1244,13 +1319,23 @@
         // 同一道题停太久：多半是点选即判、页面没有“下一题”，判本节答完继续往下走
         if (q && q.sig === state.quizSig && !state.answering) {
           if (!state.quizStuckAt) state.quizStuckAt = Date.now();
+          var stuckFor = Date.now() - state.quizStuckAt;
           // 只有已经作答且页面给了判题结果，才认为这题不需要提交按钮
-          if (Date.now() - state.quizStuckAt > 12000 && hasQuizFeedback()) {
+          if (stuckFor > 12000 && hasQuizFeedback()) {
             state.quizStuckAt = 0;
             state.quizSig = '';
             if (state.cfg.autoNext) {
               log('本节题目已答完，进入下一项', true);
               gotoNextItem('习题已完成');
+            }
+          } else if (stuckFor > 6000) {
+            // 同一道题挂太久但页面其实已经切到视频了（旧习题 DOM 没被移除）：直接把视频播起来
+            var vv = pickVideo();
+            if (vv && isReallyVisible(vv) && vv.paused && !vv.ended) {
+              log('页面上已经是视频，旧习题不再处理，开始播放', true);
+              state.quizSig = '';
+              state.quizStuckAt = 0;
+              tryPlay(vv);
             }
           }
           return;
@@ -1342,9 +1427,9 @@
     var root = document.createElement('div');
     root.id = 'cxb-root';
     root.innerHTML = [
-      '<div id="cxb-ball" title="传智预习助手 v0.1.8">传智</div>',
+      '<div id="cxb-ball" title="传智预习助手 v0.1.9">传智</div>',
       '<div id="cxb-panel">',
-      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.8</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
+      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.9</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
       '  <div class="cxb-body">',
       '    <div class="cxb-status" id="cxb-status">当前页面：未知 / 未运行</div>',
       '    <div class="cxb-row"><label>自动播放视频</label><input type="checkbox" id="cxb-autoPlay"></div>',
@@ -1622,7 +1707,7 @@
     buildUI();
     applyUIPos();
     setOpen(state.ui.open);
-    log('脚本已加载，v0.1.8，点击「开始」运行', true);
+    log('脚本已加载，v0.1.9，点击「开始」运行', true);
   }
 
   if (document.readyState === 'loading') {
