@@ -1,7 +1,7 @@
-// ==UserScript==
+﻿// ==UserScript==
 // @name         传智预习助手
 // @namespace    local.ityxb.helper
-// @version      0.1.0
+// @version      0.1.1
 // @description  传智高校学习平台预习页：视频加速/静音/自动播放、自动切换下一节、习题自动作答
 // @match        https://stu.ityxb.com/*
 // @match        https://*.ityxb.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 传智预习助手 v0.1.0
+ * 传智预习助手 v0.1.1
  * 单文件、无外部依赖。只做三件事：
  *   1. 视频：静音、倍速、自动播放、切后台续播
  *   2. 目录：看完自动点下一个未完成的小节 / 习题
@@ -559,11 +559,13 @@
     var optLines = q.options.map(function (o, i) {
       return String.fromCharCode(65 + i) + '、' + o;
     }).join('\n');
-    var sys = '你是课程习题作答助手。只输出严格 JSON，不要 markdown。' +
-      '格式：{"answer":"A"}（单选/判断）或 {"answer":"AB"}（多选）或 {"answer":"答案文字"}（填空/简答）';
+    var sys = q.type === 'code'
+      ? '你是编程题解答助手。只输出严格 JSON：{"answer":"完整可运行的代码"}，不要 markdown 围栏，不要解释'
+      : '你是课程习题作答助手。只输出严格 JSON，不要 markdown。' +
+        '格式：{"answer":"A"}（单选/判断）或 {"answer":"AB"}（多选）或 {"answer":"答案文字"}（填空/简答）';
     var user = '题型：' + (q.typeText || q.type) + '\n题干：' + q.stem +
       (optLines ? '\n选项：\n' + optLines : '') +
-      '\n请给出正确答案。多选按字母顺序拼接，判断题用“对/错”。';
+      (q.type === 'code' ? '\n请给出可直接提交的完整代码。' : '\n请给出正确答案。多选按字母顺序拼接，判断题用“对/错”。');
     var body = {
       model: cfg.model,
       temperature: 0.2,
@@ -633,8 +635,89 @@
     }
   }
 
+  // 把代码写进页面上的编辑器（Ace / CodeMirror / Monaco / KindEditor / textarea 兜底）
+  function stripFence(s) {
+    return String(s).replace(/^```[a-zA-Z0-9]*\s*/,'').replace(/```\s*$/,'').trim();
+  }
+
+  function writeCode(code) {
+    var src = stripFence(code);
+    // Ace（传智编程题主用）
+    var aceEl = $('.ace_editor') || $('[class*="ace_editor"]') || $('#ace-editor');
+    if (aceEl) {
+      try {
+        var ed = null;
+        if (window.ace && typeof window.ace.edit === 'function') ed = window.ace.edit(aceEl);
+        else if (aceEl.env && aceEl.env.editor) ed = aceEl.env.editor;
+        if (ed && typeof ed.setValue === 'function') {
+          ed.setValue(src, -1);
+          if (typeof ed.clearSelection === 'function') ed.clearSelection();
+          if (typeof ed.navigateFileEnd === 'function') ed.navigateFileEnd();
+          return 'Ace 编辑器';
+        }
+      } catch (e) {
+        // 继续尝试其它编辑器
+      }
+    }
+    // CodeMirror
+    var cmEl = $('.CodeMirror');
+    if (cmEl && cmEl.CodeMirror) {
+      try {
+        cmEl.CodeMirror.setValue(src);
+        return 'CodeMirror';
+      } catch (e) {
+        // 忽略
+      }
+    }
+    // Monaco
+    try {
+      if (window.monaco && window.monaco.editor && window.monaco.editor.getModels) {
+        var models = window.monaco.editor.getModels();
+        if (models && models.length) {
+          models[0].setValue(src);
+          return 'Monaco';
+        }
+      }
+    } catch (e) {
+      // 忽略
+    }
+    // KindEditor：内容在 iframe 里
+    var ke = $('.ke-edit-iframe') || $('.ke-edit iframe');
+    if (ke) {
+      try {
+        var kd = ke.contentDocument;
+        if (kd && kd.body) {
+          kd.body.textContent = src;
+          return 'KindEditor';
+        }
+      } catch (e) {
+        // 忽略
+      }
+    }
+    // 纯文本域兜底
+    var tas = $$('textarea');
+    for (var i = 0; i < tas.length; i++) {
+      var ta = tas[i];
+      if (!isVisible(ta)) continue;
+      ta.value = src;
+      try {
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        ta.dispatchEvent(new Event('change', { bubbles: true }));
+      } catch (e) {
+        // 忽略
+      }
+      return '文本框';
+    }
+    return '';
+  }
+
   // 把模型给的答案落到页面上
   function applyAnswer(q, ans) {
+    if (q.type === 'code') {
+      var how = writeCode(ans);
+      log(how ? ('代码已写入：' + how) : '没找到代码编辑器', true);
+      return !!how;
+    }
     var root = quizRoot();
     var els = optionEls(root);
     var letters = String(ans).toUpperCase().replace(/[^A-Z]/g, '');
@@ -869,9 +952,9 @@
     var root = document.createElement('div');
     root.id = 'cxb-root';
     root.innerHTML = [
-      '<div id="cxb-ball" title="传智预习助手 v0.1.0">传智</div>',
+      '<div id="cxb-ball" title="传智预习助手 v0.1.1">传智</div>',
       '<div id="cxb-panel">',
-      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.0</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
+      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.1</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
       '  <div class="cxb-body">',
       '    <div class="cxb-status" id="cxb-status">当前页面：未知 / 未运行</div>',
       '    <div class="cxb-row"><label>自动播放视频</label><input type="checkbox" id="cxb-autoPlay"></div>',
@@ -1102,7 +1185,7 @@
     buildUI();
     applyUIPos();
     setOpen(state.ui.open);
-    log('脚本已加载，v0.1.0，点击「开始」运行', true);
+    log('脚本已加载，v0.1.1，点击「开始」运行', true);
   }
 
   if (document.readyState === 'loading') {
