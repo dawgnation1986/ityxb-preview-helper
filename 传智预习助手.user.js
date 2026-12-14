@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         传智预习助手
 // @namespace    local.ityxb.helper
-// @version      0.1.6
+// @version      0.1.7
 // @description  传智高校学习平台预习页：视频加速/静音/自动播放、自动切换下一节、习题自动作答
 // @match        https://stu.ityxb.com/*
 // @match        https://*.ityxb.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 传智预习助手 v0.1.6
+ * 传智预习助手 v0.1.7
  * 单文件、无外部依赖。只做三件事：
  *   1. 视频：静音、倍速、自动播放、切后台续播
  *   2. 目录：看完自动点下一个未完成的小节 / 习题
@@ -74,6 +74,7 @@
     endedAt: 0,
     fillCount: 0,
     fillRate: 0,
+    fillItem: '',
     quizTries: 0,
     answering: false,
     lastAnswerAt: 0,
@@ -341,6 +342,26 @@
     return state.fillRate > 0 ? state.fillRate : state.cfg.rate;
   }
 
+  // 开始补进度：锁定 1 倍速，并记住是哪一项
+  function startFill(v) {
+    state.fillRate = 1;
+    state.fillItem = normTitle(currentTitle());
+    if (v) {
+      try {
+        v.playbackRate = 1;
+      } catch (e) {
+        // 忽略
+      }
+    }
+  }
+
+  // 解除补进度锁定，恢复配置倍速（切项 / 改配置时都要调，否则一直卡在 1 倍速）
+  function clearFill() {
+    state.fillRate = 0;
+    state.fillItem = '';
+    state.fillCount = 0;
+  }
+
   function tryPlay(v) {
     if (!v) return false;
     if (state.cfg.mute) {
@@ -444,7 +465,7 @@
       }
     }
     try {
-      if (Math.abs((v.playbackRate || 1) - state.cfg.rate) > 0.01) v.playbackRate = state.cfg.rate;
+      if (Math.abs((v.playbackRate || 1) - wantRate()) > 0.01) v.playbackRate = wantRate();
     } catch (e) {
       // 忽略
     }
@@ -580,8 +601,7 @@
     state.lastItemTitle = info.title;
     state.lastItemNorm = info.norm;
     state.lastItemAt = Date.now();
-    state.fillCount = 0;
-    state.fillRate = 0;
+    clearFill();
     state.endedAt = 0;
     // 点击目标优先 .point-info-box（Vue 的点击事件挂在这一层），只点一次
     var target = $('.point-info-box', el) || el;
@@ -955,13 +975,8 @@
     if (p !== null && p < 100) {
       if (state.fillCount < 3) {
         state.fillCount += 1;
-        state.fillRate = 1;
+        startFill(v);
         log('视频已播完，本节进度 ' + p + '%，改用 1 倍速重播补齐（第 ' + state.fillCount + ' 次）', true);
-        try {
-          v.playbackRate = 1;
-        } catch (e) {
-          // 忽略
-        }
         try {
           v.currentTime = 0;
         } catch (e) {
@@ -979,6 +994,7 @@
         return;
       }
       log('已重播 ' + state.fillCount + ' 次，本节进度仍为 ' + p + '%，进入下一项', true);
+      clearFill();
       gotoNextItem(reason);
       return;
     }
@@ -1012,12 +1028,7 @@
         var v = state.video;
         if (!resumed && v && isFinite(v.duration) && v.currentTime < v.duration - 1) {
           resumed = true;
-          state.fillRate = 1;
-          try {
-            v.playbackRate = 1;
-          } catch (e) {
-            // 忽略
-          }
+          startFill(v);
           try {
             v.play();
           } catch (e) {
@@ -1137,18 +1148,28 @@
         state.quizSig = '';
         state.quizTries = 0;
         state.endedAt = 0;
+        // 换页面就解除补进度锁定，否则新视频会一直卡在 1 倍速
+        clearFill();
       }
       state.kind = detectKind();
       renderStatus();
       if (state.kind === 'video') {
         var v = pickVideo();
         if (v) {
+          // 当前项已经不是补进度那一项了（手动或平台自己切了），解除锁定恢复配置倍速
+          if (state.fillRate > 0) {
+            var nowItem = normTitle(currentTitle());
+            if (nowItem && state.fillItem && nowItem !== state.fillItem) {
+              clearFill();
+              log('已切到新的一节，恢复 ' + state.cfg.rate + ' 倍速', true);
+            }
+          }
           // 补进度期间一旦达到 100%，立刻停补并进入下一项
           if (state.fillRate > 0) {
             var fp = currentItemPercent();
             if (fp !== null && fp >= 100) {
               log('本节进度已补齐到 100%', true);
-              state.fillRate = 0;
+              clearFill();
               state.endedAt = 0;
               advanceAfterDone('进度已补齐');
               return;
@@ -1163,6 +1184,14 @@
           }
           if (state.video !== v) setupVideo(v);
           else if (state.cfg.autoPlay && v.paused) tryPlay(v);
+          // 平台改倍速 / 上一节补进度没收尾，都在这里纠正回来
+          if (Math.abs((v.playbackRate || 1) - wantRate()) > 0.01) {
+            try {
+              v.playbackRate = wantRate();
+            } catch (e) {
+              // 忽略
+            }
+          }
         }
         return;
       }
@@ -1208,6 +1237,7 @@
     if (state.running) return;
     state.running = true;
     state.cfg = loadCfg();
+    clearFill();
     syncForm();
     if (state.cfg.bgKeep) enableVisShield();
     log('已开始运行', true);
@@ -1226,6 +1256,7 @@
       state.timer = 0;
     }
     disableVisShield();
+    clearFill();
     log('已停止', true);
     setRunningUI(false);
   }
@@ -1271,9 +1302,9 @@
     var root = document.createElement('div');
     root.id = 'cxb-root';
     root.innerHTML = [
-      '<div id="cxb-ball" title="传智预习助手 v0.1.6">传智</div>',
+      '<div id="cxb-ball" title="传智预习助手 v0.1.7">传智</div>',
       '<div id="cxb-panel">',
-      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.6</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
+      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.7</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
       '  <div class="cxb-body">',
       '    <div class="cxb-status" id="cxb-status">当前页面：未知 / 未运行</div>',
       '    <div class="cxb-row"><label>自动播放视频</label><input type="checkbox" id="cxb-autoPlay"></div>',
@@ -1510,6 +1541,8 @@
     if (md && md.value.trim()) cfg.model = md.value.trim();
     state.cfg = cfg;
     saveCfg();
+    // 用户手动改了配置，补进度的 1 倍速锁定要立刻解除，否则改了倍速不生效
+    clearFill();
     if (state.video) {
       try {
         state.video.playbackRate = cfg.rate;
@@ -1549,7 +1582,7 @@
     buildUI();
     applyUIPos();
     setOpen(state.ui.open);
-    log('脚本已加载，v0.1.6，点击「开始」运行', true);
+    log('脚本已加载，v0.1.7，点击「开始」运行', true);
   }
 
   if (document.readyState === 'loading') {
