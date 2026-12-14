@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         传智预习助手
 // @namespace    local.ityxb.helper
-// @version      0.1.2
+// @version      0.1.3
 // @description  传智高校学习平台预习页：视频加速/静音/自动播放、自动切换下一节、习题自动作答
 // @match        https://stu.ityxb.com/*
 // @match        https://*.ityxb.com/*
@@ -10,7 +10,7 @@
 // ==/UserScript==
 
 /*
- * 传智预习助手 v0.1.2
+ * 传智预习助手 v0.1.3
  * 单文件、无外部依赖。只做三件事：
  *   1. 视频：静音、倍速、自动播放、切后台续播
  *   2. 目录：看完自动点下一个未完成的小节 / 习题
@@ -66,6 +66,7 @@
     lastResumeAt: 0,
     resumeCount: 0,
     lastItemTitle: '',
+    lastItemNorm: '',
     lastItemAt: 0,
     nextClickCount: 0,
     quizSig: '',
@@ -399,7 +400,12 @@
     });
     v.addEventListener('ended', function () {
       log('视频播放结束', true);
-      if (state.running && state.cfg.autoNext) setTimeout(gotoNextItem, 1500);
+      if (!state.running || !state.cfg.autoNext) return;
+      setTimeout(function () {
+        // 先点掉页面上的「完成」，再进下一个视频
+        clickDoneButton();
+        setTimeout(gotoNextItem, 1200);
+      }, 800);
     });
   }
 
@@ -451,8 +457,22 @@
 
   // ---------------- 目录 ----------------
 
+  // 只取“知识点/习题”这类叶子项：必须带进度百分比，且不包含其它 chapter-item-box
+  // 章标题（第2章 Java编程基础）没有百分比，点它只会折叠目录，会导致视频反复重播
   function dirItems() {
-    return $$('.chapter-item-box');
+    return $$('.chapter-item-box').filter(function (el) {
+      if (!/\d{1,3}\s*%/.test(text(el))) return false;
+      return $$('.chapter-item-box', el).length === 0;
+    });
+  }
+
+  // 去掉时长（05:22）、百分比、空白，便于和顶部标题模糊匹配
+  function normTitle(s) {
+    return String(s || '')
+      .replace(/[（(][^）)]*[）)]/g, '')
+      .replace(/\d{1,3}\s*%/g, '')
+      .replace(/\s+/g, '')
+      .trim();
   }
 
   // 每项的文字与进度：形如 “什么是Java （05:22） 100%” / “习题 0%”
@@ -461,6 +481,7 @@
     var m = t.match(/(\d{1,3})\s*%/);
     return {
       title: t.replace(/\d{1,3}\s*%/, '').trim(),
+      norm: normTitle(t),
       percent: m ? Number(m[1]) : null,
       text: t,
       isQuiz: /习题/.test(t)
@@ -469,34 +490,34 @@
 
   function currentTitle() {
     var h = $('.preview_play-header') || $('.video-play-box');
-    return text(h).slice(0, 40);
+    return text(h).slice(0, 60);
   }
 
-  // 找下一个未完成项：跳过 100% 的，跳过当前项
+  // 找下一个未完成项：只在叶子项里找当前项之后第一个没到 100% 的，没有则从头找
   function findNextItem() {
     var items = dirItems();
     if (!items.length) return null;
-    var cur = currentTitle();
+    var cur = normTitle(currentTitle());
     var curIdx = -1;
     for (var i = 0; i < items.length; i++) {
       var info = itemInfo(items[i]);
-      if (cur && info.title && cur.indexOf(info.title) >= 0) {
+      if (cur && info.norm && cur.indexOf(info.norm) >= 0) {
         curIdx = i;
         break;
       }
     }
-    for (var j = 0; j < items.length; j++) {
-      var it = itemInfo(items[j]);
-      if (j === curIdx) continue;
-      if (it.percent !== null && it.percent >= 100) continue;
-      if (j > curIdx || curIdx < 0) return items[j];
+    var pick = function (el) {
+      var it = itemInfo(el);
+      // 选中的就是当前正打开的那一项，点了也没用
+      if (cur && it.norm && cur.indexOf(it.norm) >= 0) return false;
+      return it.percent === null || it.percent < 100;
+    };
+    for (var j = curIdx + 1; j < items.length; j++) {
+      if (pick(items[j])) return items[j];
     }
-    // 后面都完成了，再找前面的未完成项
     for (var k = 0; k < items.length; k++) {
-      var it2 = itemInfo(items[k]);
       if (k === curIdx) continue;
-      if (it2.percent !== null && it2.percent >= 100) continue;
-      return items[k];
+      if (pick(items[k])) return items[k];
     }
     return null;
   }
@@ -508,8 +529,14 @@
       return false;
     }
     var info = itemInfo(el);
+    // 同一项刚点过就别重复点，避免视频反复重播
+    if (info.norm === state.lastItemNorm && Date.now() - state.lastItemAt < 15000) {
+      log('“' + info.title + '”刚点过还没生效，等页面加载', true);
+      return false;
+    }
     state.nextClickCount += 1;
     state.lastItemTitle = info.title;
+    state.lastItemNorm = info.norm;
     state.lastItemAt = Date.now();
     clickEl(el);
     log('切换到下一项：' + info.title + (reason ? '（' + reason + '）' : ''), true);
@@ -777,15 +804,40 @@
 
   function submitQuiz() {
     var root = quizRoot();
-    var btns = $$('button,.el-button', root || document);
+    var btns = $$('button,.el-button,a', root || document);
+    // 「完成」优先，其次是提交/确认
     for (var i = 0; i < btns.length; i++) {
       var t = text(btns[i]);
-      if (/提交|确认|确定|下一题|下一道/.test(t) && !/取消/.test(t)) {
+      if (!t || t.length > 8 || /取消/.test(t)) continue;
+      if (/^(完成|完成学习)$/.test(t) && isVisible(btns[i])) {
         clickEl(btns[i]);
         return t;
       }
     }
+    for (var j = 0; j < btns.length; j++) {
+      var t2 = text(btns[j]);
+      if (/提交|确认|确定|下一题|下一道/.test(t2) && !/取消/.test(t2)) {
+        clickEl(btns[j]);
+        return t2;
+      }
+    }
     return '';
+  }
+
+  // 视频页 / 习题页可能要先点「完成」任务点才算过，再进下一个
+  function clickDoneButton() {
+    var els = $$('button,.el-button,a,div,span');
+    for (var i = 0; i < els.length; i++) {
+      var t = text(els[i]);
+      if (!t || t.length > 6) continue;
+      if (!/^(完成|完成学习|提交完成)$/.test(t)) continue;
+      if (!isVisible(els[i])) continue;
+      if (clickEl(els[i])) {
+        log('点击「' + t + '」完成本节');
+        return true;
+      }
+    }
+    return false;
   }
 
   // 有些题点选项即判（页面直接弹“恭喜你答对了”），没有提交按钮，这时找“下一题”
@@ -837,6 +889,14 @@
         log('已点击：' + btn, true);
         state.quizTries = 0;
         await sleep(1200);
+        // 「完成」= 本节任务点结束，直接进下一个视频/小节
+        if (/完成/.test(btn)) {
+          if (state.cfg.autoNext) {
+            log('本节已完成，进入下一项', true);
+            gotoNextItem('本节已完成');
+          }
+          return;
+        }
         var q2 = readQuestion();
         if (q2 && q2.sig === q.sig) {
           state.quizTries += 1;
@@ -1005,9 +1065,9 @@
     var root = document.createElement('div');
     root.id = 'cxb-root';
     root.innerHTML = [
-      '<div id="cxb-ball" title="传智预习助手 v0.1.2">传智</div>',
+      '<div id="cxb-ball" title="传智预习助手 v0.1.3">传智</div>',
       '<div id="cxb-panel">',
-      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.2</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
+      '  <div class="cxb-head" id="cxb-head"><span class="cxb-title">传智预习助手<span class="cxb-ver">v0.1.3</span></span><span class="cxb-fold" id="cxb-fold">收起</span></div>',
       '  <div class="cxb-body">',
       '    <div class="cxb-status" id="cxb-status">当前页面：未知 / 未运行</div>',
       '    <div class="cxb-row"><label>自动播放视频</label><input type="checkbox" id="cxb-autoPlay"></div>',
@@ -1024,6 +1084,8 @@
       '      <div class="cxb-row"><label>API Key</label><input type="password" id="cxb-apiKey" placeholder="sk-..."></div>',
       '      <div class="cxb-row"><label>模型</label><input type="text" id="cxb-model" placeholder="gpt-4o-mini"></div>',
       '      <div class="cxb-btns"><button class="cxb-btn cxb-ghost" id="cxb-saveCfg">保存配置</button><button class="cxb-btn cxb-ghost" id="cxb-clearBank">清空题库</button></div>',
+      '      <div class="cxb-btns"><button class="cxb-btn cxb-ghost" id="cxb-expBank">导出题库</button><button class="cxb-btn cxb-ghost" id="cxb-impBank">导入题库</button></div>',
+      '      <input type="file" id="cxb-bankFile" accept=".json,application/json" style="display:none">',
       '    </div>',
       '    <div id="cxb-log"></div>',
       '  </div>',
@@ -1065,6 +1127,49 @@
       state.bank = {};
       saveBank();
       toast('题库已清空');
+    });
+    document.getElementById('cxb-expBank').addEventListener('click', function () {
+      state.bank = state.bank || loadBank();
+      var blob = new Blob([JSON.stringify(state.bank, null, 2)], { type: 'application/json' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'cxb_bank_' + new Date().toISOString().slice(0, 10) + '.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () {
+        URL.revokeObjectURL(a.href);
+      }, 3000);
+      log('已导出题库（' + Object.keys(state.bank).length + ' 条）', true);
+    });
+    document.getElementById('cxb-impBank').addEventListener('click', function () {
+      var f = document.getElementById('cxb-bankFile');
+      if (f) f.click();
+    });
+    document.getElementById('cxb-bankFile').addEventListener('change', function (e) {
+      var file = e.target.files && e.target.files[0];
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        try {
+          var o = JSON.parse(String(reader.result));
+          if (!o || typeof o !== 'object') throw new Error('不是 JSON 对象');
+          var n = 0;
+          Object.keys(o).forEach(function (k) {
+            if (typeof o[k] === 'string') {
+              state.bank[k] = o[k];
+              n += 1;
+            }
+          });
+          saveBank();
+          log('已导入题库 ' + n + ' 条，共 ' + Object.keys(state.bank).length + ' 条', true);
+          toast('题库已导入');
+        } catch (err) {
+          log('题库导入失败：' + errMsg(err), true);
+        }
+        e.target.value = '';
+      };
+      reader.readAsText(file);
     });
     ['autoPlay', 'mute', 'bgKeep', 'autoNext', 'autoQuiz', 'rate', 'quizDelay'].forEach(function (f) {
       var el = document.getElementById('cxb-' + f);
@@ -1238,7 +1343,7 @@
     buildUI();
     applyUIPos();
     setOpen(state.ui.open);
-    log('脚本已加载，v0.1.2，点击「开始」运行', true);
+    log('脚本已加载，v0.1.3，点击「开始」运行', true);
   }
 
   if (document.readyState === 'loading') {
